@@ -2,16 +2,11 @@
 #
 # import mysql.connector
 import time
-import datetime
 
 def init():
 	global db 
 	global cmdMap
-	global srvVer
-	global validCliVer
 
-	srvVer = "00.00.017"
-	validCliVer = ["18.0"]
 	cmdMap = {"ping": handlePing, "keepAlive": handleKeepAlive }
 	
 	db = _server.getDatabaseManager()
@@ -21,11 +16,8 @@ def destroy():
 	_server.trace( "Python extension dying" )
 
 
-def escapeQuotes(string):
-	string2 = str(string).replace( '"', '\"')
-	string2 = string2.replace( "'", "\'")
-	string2 = string2.replace("\\", "\\\\")
-	return string2
+def escapeQuotes(value):
+	return str(value).replace("\\", "\\\\").replace("'", "''")
 
 
 def handleRequest(cmd, params, who, roomId, protocol):
@@ -35,131 +27,62 @@ def handleRequest(cmd, params, who, roomId, protocol):
 		
 
 def handleInternalEvent(evt):
+	if evt.getEventName() != "loginRequest":
+		return
+
 	chan = evt.getObject("chan")
-	# nick = "chumbawumbA"
-	nick = evt.getParam("nick")
-	passw = evt.getParam("pass")
-	cliVer = None
-	debugFlags = None
-	md5hash = None
-	# Get the secret key of this channel
-	key = _server.getSecretKey(chan)
-	_server.trace("key = " + str(key))
+	nick_parts = str(evt.getParam("nick")).split(",")
+	if len(nick_parts) < 2:
+		sendLoginError(chan, "Wrong client, use launcher to check for updates")
+		return
+	if nick_parts[1].split(".")[0] != "18":
+		sendLoginError(chan, "Invalid client version")
+		return
 
-	#_server.trace("evt = " + ' '.join(map(str, dir(evt))) )
-	evtName = evt.getEventName()
-	_server.trace( "Received internal event: " + evt.getEventName() )
-	if evtName == "loginRequest":
-		#### special case if user nick starts with 'version=', we do a client/server version validation.  #######
-		importantInfo = nick.split(',')	
-		if len(importantInfo) > 1:
-			nick = importantInfo[0]
-			cliVer = importantInfo[1]
-			_server.trace("attempting client/server version validation!")
-			_server.trace("cliVer=" + cliVer)
-			_server.trace("nick=" + escapeQuotes(nick))
-			
-			#if client version isnt what is expected, do the following:
-			valid = False
-			if (cliVer >= validCliVer):
-				valid = True
-			if valid == False:
-				user = _server.getUserByChannel(chan)
+	nick = escapeQuotes(nick_parts[0])
+	password_hash = escapeQuotes(evt.getParam("pass"))
+	key = escapeQuotes(_server.getSecretKey(chan))
+	query = ("SELECT Username, Nick, ID, Paid, Password FROM user "
+		"WHERE Username = '%s' AND MD5(CONCAT('%s', Password)) = '%s'") % (nick, key, password_hash)
+	users = db.executeQuery(query)
+	if not users or users.size() != 1:
+		sendLoginError(chan, "Invalid credentials, check your username and password")
+		return
 
-				response = {}
-				response["_cmd"] = "logKO"
-				response["err"] = "Invalid client version"
-				response["status"] = 403
-				_server.sendResponse(response, -1, None, chan)
-				#_server.disconnectUser(user)  # disconnect client if version does not validate.
-				return
-		else:
-			response = {}
-			response["_cmd"] = "logKO"
-			response["err"] = "Wrong client , use launcher to check for updates"
-			response["status"] = 403
-			_server.sendResponse(response, -1, None, chan)
-			return
+	row = users.get(0)
+	username = row.getItem("Username")
+	player_id = row.getItem("ID")
+	_server.loginUser(row.getItem("Nick") or username, row.getItem("Password"), chan)
+	user = _server.getUserByChannel(chan)
+	if user is None:
+		sendLoginError(chan, "Could not start a login session")
+		return
 
-		#########################################################################################	
-	
-		error = ""
-		valid = 0
-		response = {}
-		user = None
-		session_token = None
-		userIP = chan.socket().getInetAddress().getHostAddress()
-		queryRes = None
-		checkSQL = "SELECT * FROM user WHERE username = '" + escapeQuotes(nick) + "' AND MD5(CONCAT('" + key + "', Password)) = '" + escapeQuotes(passw) + "';"
-		UserCheckQueryResult = db.executeQuery(checkSQL)
-		if (UserCheckQueryResult) and (UserCheckQueryResult.size() > 0):
-				queryRes = UserCheckQueryResult.get(0).getItem("Result")
-				_server.trace('User login request result: ' + str(result))
-				row = queryRes.get(0)
-				username = row.getItem("Username")
-				display_name = row.getItem("Nick")
-				playerID = row.getItem("ID")
-				paid = row.getItem("Paid")
-				dbpass = row.getItem("Password")
-				# session_token = generate_token()
-				gentoken = "SELECT UUID() AS token;"
-				tokenQuery = db.executeQuery(gentoken)
-				if (tokenQuery.size() > 0):
-					for row in tokenQuery:
-						session_token = str(row.getItem("token"))
-				# _server.trace('TOKEN GENERATED SUCCESSFULLY.')
-				sql = "INSERT INTO tokens VALUES(" + escapeQuotes(str(playerID)) + ", '" + escapeQuotes(session_token) + "') ON DUPLICATE KEY UPDATE token='" + escapeQuotes(session_token) + "'"
-				success = db.executeCommand(sql)
-				if not success:
-					error = "Record insertion failed."
-				else:
-					response["_cmd"] = "logOK"
-					if display_name is not None:
-						obj = _server.loginUser(display_name, dbpass, chan)
-					else:
-						obj = _server.loginUser(nick, dbpass, chan)
-							#if obj.success == true:
-					_server.trace("Calling getUserByChannel()!")
-					user = _server.getUserByChannel(chan)
-					response["name"] = username
-					# the ID returned HAS to be the userId generated by smartfox.
-					response["id"] = str(user.getUserId())
-					#response["id"] = ID 
-					response["playerId"] = playerID
-					response["paid"] = paid
-					response["sessionToken"] = str(session_token)
-					
-					# now write login date
-					ts = time.time()
-					timestamp = datetime.datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
-					ip = user.getIpAddress()
+	tokens = db.executeQuery("SELECT UUID() AS token")
+	if not tokens or tokens.size() != 1:
+		sendLoginError(chan, "Could not create a session token")
+		_server.disconnectUser(user)
+		return
+	session_token = tokens.get(0).getItem("token")
+	save_token = ("INSERT INTO tokens (userID, token) VALUES (%d, '%s') "
+		"ON DUPLICATE KEY UPDATE token = '%s'") % (int(player_id), session_token, session_token)
+	if not db.executeCommand(save_token):
+		sendLoginError(chan, "Could not save the session token")
+		_server.disconnectUser(user)
+		return
 
-					sql = "UPDATE shso.user SET LastLogin = '" + escapeQuotes(timestamp) + "'  WHERE username = '" + escapeQuotes(nick) + "'";
-					success = db.executeCommand(sql)
-
-		# elif valid == -1:
-		# 	response["_cmd"] = "logKO"
-		# 	response["err"] = failMsg
-		# 	response["status"] = 443
-		# 	_server.trace(failMsg)
-
-		_server.trace("Calling sendResponse()!")
-		_server.sendResponse(response, -1, None, chan)
-
-		response = {}
-		if error == "":
-			_server.trace("Calling sendRoomList()!")
-			_server.sendRoomList(user)
-			_server.trace("Called sendRoomList()!")
-			zone = _server.getCurrentZone()
-			room = zone.getRoomByName("lobby")	
-			_server.joinRoom(user,-1,True,room.getId(),"",False,True)
-			response["_cmd"] = "notification_ready"
-		else: 
-			response["_cmd"] = "logKO"
-		_server.sendResponse(response, -1, None, [user])
+	db.executeCommand("UPDATE user SET LastLogin = CURRENT_TIMESTAMP WHERE ID = %d" % int(player_id))
+	response = {"_cmd": "logOK", "name": username, "id": str(user.getUserId()),
+		"playerId": player_id, "paid": row.getItem("Paid"), "sessionToken": session_token}
+	_server.sendResponse(response, -1, None, chan)
+	_server.sendRoomList(user)
+	lobby = _server.getCurrentZone().getRoomByName("lobby")
+	_server.joinRoom(user, -1, True, lobby.getId(), "", False, True)
+	_server.sendResponse({"_cmd": "notification_ready"}, -1, None, [user])
 
 
+def sendLoginError(chan, message):
+	_server.sendResponse({"_cmd": "logKO", "err": message, "status": 403}, -1, None, chan)
 
 
 def handlePing(params, who, roomId):

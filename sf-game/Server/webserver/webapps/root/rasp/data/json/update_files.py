@@ -39,6 +39,26 @@ def checkHashes():
 			hash = os.popen('md5sum /srv/ftp/game/Win64/bin/shso_Data/' + file).read().split(' ')[0]
 			importantFiles[file] = hash
 
+def respondWithoutUpdates(request, response):
+	for file_path in importantFiles:
+		if os.path.isfile('/srv/ftp/game/Win64/bin/shso_Data/' + file_path):
+			return False
+
+	file_path = request.getParameter("filePath")
+	if request.getParameter("hashCheckComplete") == "0":
+		body = ""
+	elif file_path in importantFiles:
+		body = file_path
+	else:
+		body = "|"
+	writer = response.getWriter()
+	writer.println('<response><status>200</status><headers>'
+		'<Content-Type>application/json; charset=UTF-8</Content-Type>'
+		'</headers><body>' + body + '</body></response>')
+	writer.close()
+	return True
+
+
 class update_files(HttpServlet):
 
 	def __init__(self):
@@ -51,6 +71,9 @@ class update_files(HttpServlet):
 	#
 	def doPost(self, request, response):	
 		if (pylibcsp.ipcheck(False)):   # don't process request if not a valid client
+			return
+
+		if respondWithoutUpdates(request, response):
 			return
 		
 		# Get a reference to the Zone where the target extension is running
@@ -165,6 +188,9 @@ class update_files(HttpServlet):
 	#
 	def doGet(self, request, response):
 		if (pylibcsp.ipcheck(False)):   # don't process request if not a valid client
+			return
+
+		if respondWithoutUpdates(request, response):
 			return
 		
 		# Get a reference to the Zone where the target extension is running

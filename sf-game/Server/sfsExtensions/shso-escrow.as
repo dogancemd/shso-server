@@ -795,7 +795,7 @@ function handleHeroCreate(params, user, room)
 	var users = curRoom.getAllUsers()
 
 	///////// write active player info to active_players table in database.  ///////
-	var sql = "INSERT INTO active_players (SfUserID, ShsoUserID, SfRoomID, Hero, BlobText) VALUES(" + _server.escapeQuotes(uid.toString()) + "," + _server.escapeQuotes(shsoID.toString()) + "," + _server.escapeQuotes(curRoom.getId().toString()) + ",'" + _server.escapeQuotes(hero) + "','" + _server.escapeQuotes(blob) + "') ON DUPLICATE KEY UPDATE Hero = '" + _server.escapeQuotes(hero) + "', BlobText = '" + _server.escapeQuotes(blob) + "'";
+	var sql = "INSERT INTO active_players (SfUserID, ShsoUserID, SfRoomID, Hero, BlobText) VALUES(" + _server.escapeQuotes(uid.toString()) + "," + _server.escapeQuotes(shsoID.toString()) + "," + _server.escapeQuotes(curRoom.getId().toString()) + ",'" + _server.escapeQuotes(hero) + "','" + _server.escapeQuotes(blob) + "') ON DUPLICATE KEY UPDATE ShsoUserID = VALUES(ShsoUserID), SfRoomID = VALUES(SfRoomID), Hero = '" + _server.escapeQuotes(hero) + "', BlobText = '" + _server.escapeQuotes(blob) + "'";
 	// trace("sql= " + sql);
 	var success = dbManager.executeCommand(sql);
 				
@@ -806,8 +806,10 @@ function handleHeroCreate(params, user, room)
 	/////////////////////////////////////////////////////////////////////
 
 
-	for (i=0;i<cnt;i++){
-		trace(users[i].getName())
+	var liveUsersById = {};
+	for (var userIndex = 0; userIndex < users.length; userIndex++) {
+		var roomUser = users[userIndex];
+		liveUsersById[roomUser.getUserId().toString()] = roomUser;
 	}
 
 	// CSP - prob need to change next line to send to all clients in the room.
@@ -816,7 +818,10 @@ function handleHeroCreate(params, user, room)
 
 
 	///////// now query active_players table, send hero_create response for each active player in room to client.  ///////
-	sql = "SELECT * FROM active_players WHERE SfRoomID = " + _server.escapeQuotes(curRoom.getId().toString());
+	sql = "SELECT ap.*, u.Username, CASE WHEN h.Xp IS NULL THEN 0 ELSE GETLVL(h.Xp) END AS hero_level "
+		+ "FROM active_players ap INNER JOIN shso.user u ON u.ID = ap.ShsoUserID "
+		+ "LEFT JOIN shso.heroes h ON h.UserID = ap.ShsoUserID AND h.Name = ap.Hero "
+		+ "WHERE ap.SfRoomID = " + _server.escapeQuotes(curRoom.getId().toString());
 	var queryRes = dbManager.executeQuery(sql)
 	if (queryRes != null)
 	{
@@ -824,13 +829,12 @@ function handleHeroCreate(params, user, room)
 		// var i =0;
 		// for(var tempRow in queryRes)
 		{
-			var tempRow = queryRes.get(i)
-		
-			//trace("Record n." + i)
-			//trace("Name: " + tempRow.getItem("name"))
-			//trace("Location: " + tempRow.getItem("location"))
-			//trace("Email: " + tempRow.getItem("email"))
-			//trace("-------------------------------------------")
+			var tempRow = queryRes.get(i);
+			var sfUserId = tempRow.getItem("SfUserID").toString();
+			var liveUser = liveUsersById[sfUserId];
+			if (!liveUser) {
+				continue;
+			}
 
 			res = []		// The list of params	
 			res[0] = "hero_create"		// at index = 0, we store the command name
@@ -840,33 +844,18 @@ function handleHeroCreate(params, user, room)
 
 			_server.sendResponse(res, -1, null, [user], "str")
 
-			// now send playerVars msg for each active player to all users.  (maybe needs to be done at login, not here).
-			//trace("SfUserID=" + tempRow.getItem("SfUserID").toString())
-			// var pvUser = _server.getUserById(parseInt(tempRow.getItem("SfUserID")))
-			var sql = "SELECT * FROM shso.user WHERE id = " + _server.escapeQuotes(tempRow.getItem("ShsoUserID").toString());
-			var queryResName = dbManager.executeQuery(sql);
 			var userID = tempRow.getItem("ShsoUserID");
-			var player_name = queryResName.get(0).getItem("Username").toString();
-			var squadlvlsql = "select CalculateSquadLevel(" + _server.escapeQuotes(userID) + ") AS `squadlevel`";
-			var lvlsql = "select GETLVL((SELECT XP from shso.heroes WHERE UserID = " + _server.escapeQuotes(userID) + " AND name = (SELECT hero_name from shso.equips WHERE UserID = " + _server.escapeQuotes(userID) + "))) AS `hero_level`";
-			var squad_level = 0;
-			var hero_level = 0;
-			var lvlQueryRes = dbManager.executeQuery(lvlsql);
-			var squadlvlQueryRes = dbManager.executeQuery(squadlvlsql);
-			if (lvlQueryRes && lvlQueryRes.size() > 0) {
-				hero_level = lvlQueryRes.get(0).getItem("hero_level");
+			var playerName = tempRow.getItem("Username");
+			var heroLevel = tempRow.getItem("hero_level");
+			var squadLevel = 0;
+			var squadLevelQuery = dbManager.executeQuery(
+				"SELECT CalculateSquadLevel(" + _server.escapeQuotes(userID.toString()) + ") AS squadlevel");
+			if (squadLevelQuery && squadLevelQuery.size() > 0) {
+				squadLevel = squadLevelQuery.get(0).getItem("squadlevel");
 			}
-			if (squadlvlQueryRes && squadlvlQueryRes.size() > 0) {
-				squad_level = squadlvlQueryRes.get(0).getItem("squadlevel");
-			}
-
-			res = []
-			res[0] = "playerVars"
-			// res[1] = tempRow.getItem("SfUserID").toString() + "|" + tempRow.getItem("ShsoUserID").toString() + "|" + player_name + "|true|1|1"
-			res[1] = tempRow.getItem("SfUserID").toString() + "|" + tempRow.getItem("ShsoUserID").toString() + "|" + player_name + "|" + (user.isModerator == true ? "True" : "False") + "|" + hero_level + "|" + squad_level;
-			// res[1] = tempRow.getItem("SfUserID").toString() + "|" + tempRow.getItem("ShsoUserID").toString() + "|" + player_name + "|" + (player_name == "Titan" ? "True" : "False") + "|" + hero_level + "|" + squad_level;
-			// trace("Res[1]: " + res[1]);
-			//_server.sendResponse(res, -1, null, [user], "str")
+			var moderator = liveUser.isModerator == true ? "True" : "False";
+			res = ["playerVars", sfUserId + "|" + userID + "|" + playerName + "|" + moderator + "|"
+				+ heroLevel + "|" + squadLevel];
 			_server.sendResponse(res, -1, null, users, "str")
 			// i++;
 
